@@ -1,43 +1,45 @@
-# Python
+# Python and builds
 __pycache__/
 *.py[cod]
 *.egg-info/
-dist/
-build/
 .eggs/
+.pytest_cache/
+.mypy_cache/
+/build/
+/dist/
+*.whl
 
-# Virtual environments
+# Local environments, credentials and editor files
 .venv/
 venv/
 ENV/
-
-# Secrets (never commit)
 .env
-.env.local
-.env.*.local
+.env.*
 *.pem
 *.key
 id_rsa
 id_ed25519
-
-# IDE / OS
 .idea/
 .vscode/
 *.swp
 .DS_Store
 Thumbs.db
 
-# Model / cache (large, reproducible)
+# Model caches and binary weights
 .cache/
-models/checkpoints/
+/models/
 *.pt
 *.bin
 *.safetensors
 
-# Optional: vendored vulnerable training apps (do not publish as your code)
+# Private local material
+/phase[0-9]*-*/
+/data/
+/examples/
+/final-holdout/
+/runs/
+/preserved/
 pygoat/
 PyGoat/
-**/pygoat/**
-
-# Scan artifacts
-scripts/scan_secrets_report.txt
+*.log
+Heimdall_Portfolio_Handoff.zip*

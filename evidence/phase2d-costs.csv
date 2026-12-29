@@ -1,0 +1,5 @@
+round,mode,total_files,development_files,regression_files,first_pass_wall_ms,first_pass_reduction_vs_hybrid_pct,first_pass_total_code_forwards,first_pass_anchor_forwards,regression_first_code_forwards,regression_warm_code_forwards,regression_warm_median_ms,regression_warm_p95_ms
+forward,hybrid,136,36,100,7067.2433,0.0,136,1,100,500,48.7547,67.9049
+forward,conditional,136,36,100,3992.6764,43.504472245918016,63,1,50,250,18.3666,65.7737
+reverse,hybrid,136,36,100,6929.7024,0.0,136,1,100,500,47.644800000000004,66.6041
+reverse,conditional,136,36,100,3853.5697,44.39054554492845,63,1,50,250,18.906100000000002,64.4686

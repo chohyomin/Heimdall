@@ -1,0 +1,80 @@
+{
+  "source": "Phase 2-D aggregate CPU measurement",
+  "source_sha256": "4ad49a1440aa6998aa584e56399ef7ecfa0373a928a866d508eaa42f71ceb938",
+  "timing_scope": "First-pass wall time for development and public regression together, including model initialization",
+  "published_counts_scope": "Code forward counts for the public regression subset",
+  "configuration": {
+    "seed": 1917,
+    "threads": 4,
+    "interop_threads": 1,
+    "device": "cpu",
+    "warm_repeats": 5,
+    "batch_size": 1,
+    "max_length": 256,
+    "model": "microsoft/codebert-base",
+    "model_revision": "3b0952feddeffad0063f274080e3c23d75e7eb39",
+    "rounds": 2
+  },
+  "rows": [
+    {
+      "round": "forward",
+      "mode": "hybrid",
+      "total_files": 136,
+      "development_files": 36,
+      "regression_files": 100,
+      "first_pass_wall_ms": 7067.2433,
+      "first_pass_reduction_vs_hybrid_pct": 0.0,
+      "first_pass_total_code_forwards": 136,
+      "first_pass_anchor_forwards": 1,
+      "regression_first_code_forwards": 100,
+      "regression_warm_code_forwards": 500,
+      "regression_warm_median_ms": 48.7547,
+      "regression_warm_p95_ms": 67.9049
+    },
+    {
+      "round": "forward",
+      "mode": "conditional",
+      "total_files": 136,
+      "development_files": 36,
+      "regression_files": 100,
+      "first_pass_wall_ms": 3992.6764,
+      "first_pass_reduction_vs_hybrid_pct": 43.504472245918016,
+      "first_pass_total_code_forwards": 63,
+      "first_pass_anchor_forwards": 1,
+      "regression_first_code_forwards": 50,
+      "regression_warm_code_forwards": 250,
+      "regression_warm_median_ms": 18.3666,
+      "regression_warm_p95_ms": 65.7737
+    },
+    {
+      "round": "reverse",
+      "mode": "hybrid",
+      "total_files": 136,
+      "development_files": 36,
+      "regression_files": 100,
+      "first_pass_wall_ms": 6929.7024,
+      "first_pass_reduction_vs_hybrid_pct": 0.0,
+      "first_pass_total_code_forwards": 136,
+      "first_pass_anchor_forwards": 1,
+      "regression_first_code_forwards": 100,
+      "regression_warm_code_forwards": 500,
+      "regression_warm_median_ms": 47.644800000000004,
+      "regression_warm_p95_ms": 66.6041
+    },
+    {
+      "round": "reverse",
+      "mode": "conditional",
+      "total_files": 136,
+      "development_files": 36,
+      "regression_files": 100,
+      "first_pass_wall_ms": 3853.5697,
+      "first_pass_reduction_vs_hybrid_pct": 44.39054554492845,
+      "first_pass_total_code_forwards": 63,
+      "first_pass_anchor_forwards": 1,
+      "regression_first_code_forwards": 50,
+      "regression_warm_code_forwards": 250,
+      "regression_warm_median_ms": 18.906100000000002,
+      "regression_warm_p95_ms": 64.4686
+    }
+  ]
+}

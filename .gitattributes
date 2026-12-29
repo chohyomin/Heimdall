@@ -1,0 +1,4 @@
+# Keep the published text payload byte-stable across Git checkouts.
+* text eol=lf
+# Preserve the published byte-level checksums of the evidence CSV exports.
+evidence/*.csv -text !eol
