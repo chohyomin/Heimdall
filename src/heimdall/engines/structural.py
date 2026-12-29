@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Dict, FrozenSet, Iterable, Iterator, List, Optional, Set, Tuple
 
 from ..types import StructuralFinding, StructuralResult
 from ..utils.scoring import clamp01
+from .sink_roles import Argument, CallArguments, SUBPROCESS_NAMES, sensitive_arguments, subprocess_inputs
 
 
 @dataclass(frozen=True)
@@ -14,15 +15,18 @@ class SinkSpec:
     title: str
     severity: float
     names: Tuple[str, ...]  # best-effort dotted call names (resolved via imports/attrs)
+    context: Optional[str] = None
+    policy: Optional[str] = None
 
 
 DEFAULT_SINKS: List[SinkSpec] = [
-    SinkSpec("PY001", "Dynamic code execution", 0.95, ("eval", "exec", "compile")),
-    SinkSpec("PY002", "OS command execution", 0.90, ("os.system", "subprocess.call", "subprocess.run", "subprocess.Popen")),
-    SinkSpec("PY003", "Shell-enabled subprocess", 0.95, ("subprocess.run", "subprocess.Popen")),
-    SinkSpec("PY004", "Unsafe deserialization", 0.90, ("pickle.loads", "pickle.load", "yaml.load")),
-    SinkSpec("PY005", "Potential SSRF", 0.70, ("requests.get", "requests.post", "urllib.request.urlopen")),
-    SinkSpec("PY006", "Potential SQL execution", 0.80, ("cursor.execute", "executemany", "execute")),
+    SinkSpec("PY001", "Dynamic code execution", 0.95, ("eval", "exec", "compile"), policy="code"),
+    SinkSpec("PY002", "OS command execution", 0.90, ("os.system", *SUBPROCESS_NAMES), context="shell_command", policy="command"),
+    SinkSpec("PY003", "Shell-enabled subprocess", 0.95, SUBPROCESS_NAMES, context="shell_command", policy="shell"),
+    SinkSpec("PY004", "Unsafe deserialization", 0.90, ("pickle.loads", "pickle.load", "yaml.load"), policy="deserialize"),
+    SinkSpec("PY005", "Potential SSRF", 0.70, ("requests.get", "requests.post", "requests.request", "urllib.request.urlopen"), policy="http"),
+    SinkSpec("PY006", "Potential SQL execution", 0.80, ("cursor.execute", "cursor.executemany", "executemany", "execute"),
+             context="sql_query", policy="sql"),
 ]
 
 
@@ -41,12 +45,7 @@ TAINT_SOURCES: Tuple[str, ...] = (
     "request.body",
 )
 
-SAFE_FUNCTIONS: Set[str] = {
-    "int",
-    "float",
-    "html.escape",
-    "str.replace",
-}
+HTML_TEXT = "html_text"
 
 
 def _dotted_name(node: ast.AST) -> Optional[str]:
@@ -62,21 +61,63 @@ def _is_constant_str(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
 
-def _is_sanitizer_call(func: ast.AST, resolved_name: str) -> bool:
-    # Direct name matches (best-effort resolved via imports).
-    if resolved_name in SAFE_FUNCTIONS:
-        return True
+def _verified_html_escapers(tree: ast.Module) -> Dict[str, int]:
+    """Find explicit module-level stdlib bindings without an observed rebind."""
+    candidates: Dict[ast.alias, Tuple[str, str, int]] = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                if alias.name == "html":
+                    local = alias.asname or "html"
+                    candidates[alias] = (local, f"{local}.escape", statement.lineno)
+        elif isinstance(statement, ast.ImportFrom) and statement.module == "html" and not statement.level:
+            for alias in statement.names:
+                if alias.name == "escape":
+                    local = alias.asname or "escape"
+                    candidates[alias] = (local, local, statement.lineno)
+    if not candidates:
+        return {}
 
-    # Method calls like user_data.replace(...) resolve to "<var>.replace" not "str.replace".
-    if isinstance(func, ast.Attribute) and func.attr == "replace":
-        return True
+    module_names = {local for local, spelling, _ in candidates.values() if local != spelling}
+    direct_reads = set()
+    nodes = list(ast.walk(tree))
+    for node in nodes:
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                direct_reads.add(node.func)
+            elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                if node.func.value.id in module_names:
+                    direct_reads.add(node.func.value)
 
-    # If imported as "escape" from html, resolver should map to "html.escape",
-    # but keep a small fallback.
-    if resolved_name.endswith(".escape") and ("html.escape" in SAFE_FUNCTIONS):
-        return True
-
-    return False
+    shadowed: Set[str] = set()
+    for node in nodes:
+        if isinstance(node, ast.alias) and node not in candidates:
+            if node.name == "*":
+                return {}
+            shadowed.add(node.asname or node.name.split(".", 1)[0])
+        elif isinstance(node, ast.Name):
+            # Escape of a module or function reference leaves mutations through aliases unproven.
+            if node not in direct_reads:
+                shadowed.add(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            name = _dotted_name(node)
+            if name:
+                shadowed.add(name.split(".", 1)[0])
+        elif isinstance(node, ast.arg):
+            shadowed.add(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+            if node.name:
+                shadowed.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            shadowed.add(node.rest)
+    verified: Dict[str, int] = {}
+    for local, spelling, line in candidates.values():
+        if local not in shadowed:
+            verified[spelling] = min(verified.get(spelling, line), line)
+    # An alias bound both as a module and as an imported function is ambiguous.
+    return {name: line for name, line in verified.items()
+            if not (name.endswith(".escape") and name.split(".", 1)[0] in verified)
+            and f"{name}.escape" not in verified}
 
 
 def _eval_const(node: ast.AST) -> Optional[object]:
@@ -182,12 +223,34 @@ class TraceStep:
 
 
 @dataclass(frozen=True)
+class _Protection:
+    contexts: FrozenSet[str] = frozenset()
+    preserves_input: bool = True
+
+    def then(self, following: "_Protection") -> "_Protection":
+        if not following.preserves_input:
+            return following
+        return self
+
+
+_PASS_THROUGH = _Protection()
+_UNKNOWN_TRANSFORM = _Protection(preserves_input=False)
+_HTML_ESCAPE = _Protection(frozenset({HTML_TEXT}), preserves_input=False)
+
+
+@dataclass(frozen=True)
 class TaintLabel:
     origin: str  # source:<name> or param:<idx>
     steps: Tuple[TraceStep, ...]
+    protection: _Protection = _PASS_THROUGH
 
-    def extend(self, kind: str, detail: str, lineno: Optional[int]) -> "TaintLabel":
-        return TaintLabel(self.origin, self.steps + (TraceStep(kind, detail, lineno),))
+    def extend(self, kind: str, detail: str, lineno: Optional[int], *,
+               effect: _Protection = _PASS_THROUGH, tail: Tuple[TraceStep, ...] = ()) -> "TaintLabel":
+        return TaintLabel(self.origin, self.steps + (TraceStep(kind, detail, lineno),) + tail,
+                          self.protection.then(effect))
+
+    def is_unprotected(self, context: Optional[str]) -> bool:
+        return context not in self.protection.contexts
 
 
 @dataclass(frozen=True)
@@ -200,25 +263,62 @@ class SinkTemplate:
     sink_call: str
     sink_lineno: Optional[int]
     steps_from_param: Tuple[TraceStep, ...]  # begins with param step
+    protection: _Protection
+    context: Optional[str]
 
 
 @dataclass(frozen=True)
 class FunctionSummary:
-    return_params: Set[int]
+    return_params: Set[Tuple[int, _Protection]]
     # If function returns a dict literal with string keys, keep key-specific taint labels.
     return_dict: Dict[str, Set[TaintLabel]]
     sink_templates: Tuple[SinkTemplate, ...]
+    parameters: ast.arguments
+
+
+@dataclass(frozen=True)
+class _Binding:
+    labels: FrozenSet[TaintLabel]
+    # For a mixed branch join, fields override the unknown-key fallback in labels.
+    fields: Optional[Dict[str, FrozenSet[TaintLabel]]] = None
 
 
 class _Env:
     def __init__(self) -> None:
-        # var -> taint labels OR (dict key -> taint labels)
-        self.vars: Dict[str, Union[Set[TaintLabel], Dict[str, Set[TaintLabel]]]] = {}
+        self.vars: Dict[str, _Binding] = {}
+        self.callables: Dict[str, FrozenSet[str]] = {}
+
+    def fork(self) -> "_Env":
+        copy = _Env()
+        # Field writes replace the binding, so branch snapshots can share it.
+        copy.vars = self.vars.copy()
+        copy.callables = self.callables.copy()
+        return copy
+
+    def join(self, other: "_Env") -> "_Env":
+        merged = self.fork()
+        for name in self.callables.keys() | other.callables.keys():
+            merged.callables[name] = self.callables.get(name, frozenset({""})) | other.callables.get(name, frozenset({""}))
+        for name, right in other.vars.items():
+            left = self.vars.get(name)
+            if left is None:
+                merged.vars[name] = right
+            elif left is not right:
+                labels = left.labels | right.labels
+                fields = None
+                if left.fields is not None or right.fields is not None:
+                    left_fields = left.fields or {}
+                    right_fields = right.fields or {}
+                    fields = {
+                        key: left_fields.get(key, left.labels) | right_fields.get(key, right.labels)
+                        for key in left_fields.keys() | right_fields.keys()
+                    }
+                merged.vars[name] = _Binding(labels, fields)
+        return merged
 
     def set(self, name: str, labels: Set[TaintLabel]) -> None:
-        # Assign scalar value: overwrite any dict-typed storage.
         if labels:
-            self.vars[name] = set(labels)
+            self.vars[name] = _Binding(frozenset(labels))
         else:
             self.vars.pop(name, None)
 
@@ -226,40 +326,45 @@ class _Env:
         v = self.vars.get(name)
         if v is None:
             return set()
-        if isinstance(v, set):
-            return set(v)
-        # dict referenced as a whole: conservative union of all keys
-        out: Set[TaintLabel] = set()
-        for ls in v.values():
-            out |= set(ls)
+        out = set(v.labels)
+        if v.fields is not None:
+            for labels in v.fields.values():
+                out.update(labels)
         return out
 
     def set_dict_key(self, name: str, key: str, labels: Set[TaintLabel]) -> None:
         v = self.vars.get(name)
-        if v is None or isinstance(v, set):
-            d: Dict[str, Set[TaintLabel]] = {}
-            self.vars[name] = d
+        if v is not None and v.fields is not None:
+            fallback = v.labels
+            fields = v.fields.copy()
         else:
-            d = v
-
-        if labels:
-            d[key] = set(labels)
+            fallback = frozenset()
+            fields = {}
+        # An explicit clean write must mask nonempty fallback taint for this key.
+        if labels or fallback:
+            fields[key] = frozenset(labels)
         else:
-            d.pop(key, None)
-            if not d:
-                self.vars.pop(name, None)
+            fields.pop(key, None)
+        if fields or fallback:
+            self.vars[name] = _Binding(fallback, fields)
+        else:
+            self.vars.pop(name, None)
 
     def get_dict_key(self, name: str, key: str) -> Set[TaintLabel]:
         v = self.vars.get(name)
-        if v is None or isinstance(v, set):
+        if v is None or v.fields is None:
             return set()
-        return set(v.get(key, set()))
+        return set(v.fields.get(key, v.labels))
+
+    def get_scalar(self, name: str) -> Set[TaintLabel]:
+        value = self.vars.get(name)
+        return set(value.labels) if value is not None and value.fields is None else set()
 
     def set_dict(self, name: str, mapping: Dict[str, Set[TaintLabel]]) -> None:
         if not mapping:
             self.vars.pop(name, None)
             return
-        self.vars[name] = {k: set(v) for k, v in mapping.items()}
+        self.vars[name] = _Binding(frozenset(), {key: frozenset(labels) for key, labels in mapping.items()})
 
     def clear(self, name: str) -> None:
         self.vars.pop(name, None)
@@ -313,19 +418,252 @@ class _Resolver:
         return raw
 
 
-class _Summarizer(ast.NodeVisitor):
-    def __init__(self, *, known_functions: Set[str], summaries: Dict[str, FunctionSummary], sinks: List[SinkSpec]) -> None:
-        self.known_functions = known_functions
+class _FlowVisitor(ast.NodeVisitor):
+    env: _Env
+    html_escapers: Dict[str, int]
+    functions: Dict[str, ast.arguments]
+    yaml_loader_mutated: bool
+    sink_names: FrozenSet[str]
+    sink_roots: FrozenSet[str]
+
+    def _targets(self, node: ast.AST) -> FrozenSet[str]:
+        raw = _dotted_name(node)
+        if not raw:
+            return frozenset({""})
+        head, dot, tail = raw.partition(".")
+        if head in self.env.callables:
+            return frozenset((target + dot + tail) if target else "" for target in self.env.callables[head])
+        return frozenset({raw})
+
+    def _call_names(self, node: ast.Call) -> Set[str]:
+        names = set(self._targets(node.func))
+        if "" in names:
+            names.remove("")
+            raw = _dotted_name(node.func)
+            if raw:
+                names.add(raw)
+        return names
+
+    def _remember_callable(self, name: str, value: Optional[ast.expr]) -> None:
+        targets = self._targets(value) if value is not None else frozenset({""})
+        known = any(target in self.functions or target in {"yaml.SafeLoader", "yaml.CSafeLoader"}
+                    or target in self.sink_roots or target in self.sink_names
+                    for target in targets)
+        if known:
+            self.env.callables[name] = targets
+        elif name in self.env.callables or name in {"yaml", "subprocess", "pickle", "os", "requests", "urllib", "cursor"}:
+            self.env.callables[name] = frozenset({""})
+
+    def _visit_unpack(self, targets: List[ast.expr], value: ast.expr, lineno: int) -> None:
+        if not isinstance(value, (ast.List, ast.Tuple)) or any(isinstance(item, ast.Starred) for item in value.elts):
+            return
+        for target in targets:
+            if (isinstance(target, (ast.List, ast.Tuple)) and len(target.elts) == len(value.elts)
+                    and all(isinstance(item, ast.Name) for item in target.elts)):
+                bindings = [(item.id, self._expr_labels(expr)) for item, expr in zip(target.elts, value.elts)]
+                for name, labels in bindings:
+                    self.env.set(name, {lbl.extend("assign", "unpack", lineno) for lbl in labels})
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self.resolver.on_import(node)
+        for alias in node.names:
+            local = alias.asname or alias.name.split(".", 1)[0]
+            self.env.callables[local] = frozenset({self.resolver.aliases[local]})
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self.resolver.on_importfrom(node)
+        for alias in node.names:
+            local = alias.asname or alias.name
+            qualified = self.resolver.aliases[local] if not node.level else ""
+            self.env.callables[local] = frozenset({qualified})
+
+    def _input_labels(self, value: ast.expr) -> Set[TaintLabel]:
+        if isinstance(value, (ast.Tuple, ast.List, ast.Set)):
+            return {label for item in value.elts for label in self._input_labels(item)}
+        if isinstance(value, ast.Dict):
+            return {label for item in [*value.keys, *value.values] if item is not None
+                    for label in self._input_labels(item)}
+        if isinstance(value, ast.Starred):
+            return self._input_labels(value.value)
+        return self._expr_labels(value)
+
+    def _sink_inputs(self, node: ast.Call) -> Iterator[Tuple[SinkSpec, str, float, Set[TaintLabel]]]:
+        """Share role selection between function summaries and actual findings."""
+        arguments = None
+        for name in sorted(self._call_names(node)):
+            subprocess_selection = None
+            for spec in self.sinks:
+                signature = next((sink for sink in spec.names if _sink_name_matches(name, sink)), None)
+                if signature is None:
+                    continue
+                if arguments is None:
+                    arguments = CallArguments(node)
+                shell_rule = spec.policy == "shell" or (spec.policy is None and spec.rule_id == "PY003")
+                display = name
+                severity = spec.severity + (0.05 if shell_rule else 0.10)
+                if spec.policy is None:
+                    if shell_rule:
+                        _, shell_true = subprocess_inputs(arguments)
+                        if name not in SUBPROCESS_NAMES or not shell_true:
+                            continue
+                        display = f"{name}(shell=True)"
+                    expressions = arguments.all()
+                elif spec.policy in {"command", "shell"} and name in SUBPROCESS_NAMES:
+                    if subprocess_selection is None:
+                        subprocess_selection = subprocess_inputs(arguments)
+                    expressions, shell_true = subprocess_selection
+                    if shell_rule and not shell_true:
+                        continue
+                    if spec.policy == "command" and shell_true and any(
+                            candidate.policy == "shell" and name in candidate.names for candidate in self.sinks):
+                        continue
+                    if shell_rule:
+                        display = f"{name}(shell=True)"
+                else:
+                    if spec.policy == "deserialize" and name == "yaml.load" and not self.yaml_loader_mutated:
+                        loader, ambiguous = arguments.possible(Argument(1, ("Loader",)))
+                        if (not ambiguous and len(loader) == 1
+                                and self._targets(loader[0]) in ({"yaml.SafeLoader"}, {"yaml.CSafeLoader"})):
+                            break
+                    expressions = [expr for role in sensitive_arguments(spec.policy, signature)
+                                   for expr in arguments.possible(role)[0]]
+                labels = {lbl for expr in expressions for lbl in self._input_labels(expr) if lbl.is_unprotected(spec.context)}
+                if labels:
+                    if name in ("os.system", "subprocess.run", "subprocess.call") and node.args and _is_constant_str(node.args[0]):
+                        severity = max(0.20, severity - 0.35)
+                    yield spec, display, severity, labels
+                break
+
+    def _html_escape_labels(self, node: ast.Call) -> Optional[Set[TaintLabel]]:
+        if not self.html_escapers:
+            return None
+        line = self.html_escapers.get(_dotted_name(node.func) or "")
+        if line is None or node.lineno <= line:
+            return None
+        if any(isinstance(arg, ast.Starred) for arg in node.args) or any(kw.arg is None for kw in node.keywords):
+            return None
+        data = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "s"), None)
+        if data is None:
+            return None
+        return {label.extend("sanitize", "html.escape for HTML text", node.lineno, effect=_HTML_ESCAPE)
+                for label in self._expr_labels(data)}
+
+    def _unknown_call_labels(self, node: ast.Call, call_name: str) -> Set[TaintLabel]:
+        inputs = [arg.value if isinstance(arg, ast.Starred) else arg for arg in node.args]
+        inputs.extend(kw.value for kw in node.keywords)
+        if isinstance(node.func, ast.Attribute):
+            inputs.append(node.func.value)
+        return {label.extend("call", call_name or "call", node.lineno, effect=_UNKNOWN_TRANSFORM)
+                for arg in inputs for label in self._expr_labels(arg)}
+
+    def _field_labels(self, name: str, key: str, lineno: int) -> Set[TaintLabel]:
+        labels = self.env.get_dict_key(name, key)
+        if labels:
+            return labels
+        # Symbolic caller fields still need to be matched to the actual field at instantiation.
+        return {TaintLabel(f"paramkey:{label.origin.split(':', 1)[1]}:{key}",
+                           label.steps + (TraceStep("prop", f"subscript[{key!r}]", lineno),), label.protection)
+                for label in self.env.get(name) if label.origin.startswith("param:")}
+
+    def _argument_labels(self, node: ast.Call, summary: FunctionSummary, index: int, key: Optional[str]) -> Set[TaintLabel]:
+        signature = summary.parameters
+        positional = signature.posonlyargs + signature.args
+        parameters = positional + signature.kwonlyargs
+        param = parameters[index]
+        position = index if index < len(positional) else None
+        role = Argument(position, (param.arg,) if index >= len(signature.posonlyargs) else ())
+        arguments, ambiguous = CallArguments(node).possible(role)
+        if not arguments or ambiguous:
+            default_index = index - (len(positional) - len(signature.defaults))
+            if position is None:
+                default = signature.kw_defaults[index - len(positional)]
+            else:
+                default = signature.defaults[default_index] if default_index >= 0 else None
+            if default is not None:
+                arguments.append(default)
+        out: Set[TaintLabel] = set()
+        for arg in arguments:
+            if key is not None and isinstance(arg, ast.Name):
+                out.update(self._field_labels(arg.id, key, arg.lineno) or self.env.get_scalar(arg.id))
+            elif key is not None and isinstance(arg, ast.Dict):
+                if any(not isinstance(field, ast.Constant) for field in arg.keys):
+                    out.update(self._input_labels(arg))
+                else:
+                    value = next((value for field, value in reversed(list(zip(arg.keys, arg.values))) if field.value == key), None)
+                    if value is not None:
+                        out.update(self._input_labels(value))
+            else:
+                out.update(self._input_labels(arg))
+        return out
+
+    def _returned_fields(self, node: ast.Call, summary: FunctionSummary) -> Dict[str, Set[TaintLabel]]:
+        result: Dict[str, Set[TaintLabel]] = {}
+        for key, labels in summary.return_dict.items():
+            detail = f"{node.func.id}() return[{key!r}]"
+            result[key] = set()
+            for label in labels:
+                if label.origin.startswith(("param:", "paramkey:")):
+                    parts = label.origin.split(":", 2)
+                    argument_labels = self._argument_labels(node, summary, int(parts[1]), parts[2] if len(parts) == 3 else None)
+                    result[key].update(arg.extend("call", detail, node.lineno, effect=label.protection)
+                                       for arg in argument_labels)
+                else:
+                    result[key].add(label.extend("call", detail, node.lineno))
+        return result
+
+    def _returned_params(self, node: ast.Call, summary: FunctionSummary) -> Set[TaintLabel]:
+        return {label.extend("call", f"{node.func.id}() return", node.lineno, effect=effect)
+                for index, effect in summary.return_params for label in self._argument_labels(node, summary, index, None)}
+
+    def _apply_sink_template(self, node: ast.Call, summary: FunctionSummary, template: SinkTemplate) -> Set[TaintLabel]:
+        return {merged for arg in self._argument_labels(node, summary, template.param_index, template.key)
+                if (merged := arg.extend("call", f"{node.func.id}()", node.lineno, effect=template.protection,
+                                         tail=template.steps_from_param[1:])).is_unprotected(template.context)}
+
+    def visit_block(self, statements: List[ast.stmt]) -> bool:
+        """Return whether control can reach the end of this modeled block."""
+        for statement in statements:
+            falls_through = self.visit(statement)
+            if falls_through is False or isinstance(statement, (ast.Return, ast.Raise)):
+                return False
+        return True
+
+    def visit_If(self, node: ast.If) -> bool:
+        const = _const_bool(node.test)
+        if const is not None:
+            return self.visit_block(node.body if const else node.orelse)
+
+        incoming = self.env
+        self.env = incoming.fork()
+        body_continues = self.visit_block(node.body)
+        body_env = self.env
+
+        self.env = incoming.fork() if node.orelse else incoming
+        else_continues = self.visit_block(node.orelse)
+        if body_continues:
+            self.env = body_env.join(self.env) if else_continues else body_env
+        return body_continues or else_continues
+
+
+class _Summarizer(_FlowVisitor):
+    def __init__(self, *, functions: Dict[str, ast.arguments], summaries: Dict[str, FunctionSummary],
+                 sinks: List[SinkSpec], html_escapers: Dict[str, int], yaml_loader_mutated: bool) -> None:
+        self.functions = functions
+        self.sink_names = frozenset(name for spec in sinks for name in spec.names)
+        self.sink_roots = frozenset(name.split(".", 1)[0] for name in self.sink_names)
+        self.yaml_loader_mutated = yaml_loader_mutated
         self.summaries = summaries
         self.sinks = sinks
+        self.html_escapers = html_escapers
         self.resolver = _Resolver()
         self.env = _Env()
-        self.return_params: Set[int] = set()
+        self.return_params: Set[Tuple[int, _Protection]] = set()
         self.return_dict: Dict[str, Set[TaintLabel]] = {}
         self.sink_templates: List[SinkTemplate] = []
-        self.param_name_to_index: Dict[str, int] = {}
 
     def _expr_labels(self, node: ast.AST) -> Set[TaintLabel]:
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.Starred)):
+            return self._input_labels(node)
         if isinstance(node, ast.Name):
             return self.env.get(node.id)
         if isinstance(node, ast.Subscript):
@@ -334,80 +672,45 @@ class _Summarizer(ast.NodeVisitor):
             if dotted in TAINT_SOURCES:
                 return {TaintLabel(origin=f"source:{dotted}", steps=(TraceStep("source", dotted, getattr(node, "lineno", None)),))}
             if isinstance(node.value, ast.Name) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
-                key = node.slice.value
-                labels = self.env.get_dict_key(node.value.id, key)
-                if labels:
-                    return labels
-
-                # If the base is a parameter (param:i) and we don't have key-specific info,
-                # produce a symbolic field label (paramkey:i:key) so sink templates can require that key.
-                base_labels = self.env.get(node.value.id)
-                out: Set[TaintLabel] = set()
-                for lbl in base_labels:
-                    if lbl.origin.startswith("param:"):
-                        idx = int(lbl.origin.split(":", 1)[1])
-                        out.add(
-                            TaintLabel(
-                                origin=f"paramkey:{idx}:{key}",
-                                steps=lbl.steps + (TraceStep("prop", f"subscript[{key!r}]", getattr(node, "lineno", None)),),
-                            )
-                        )
-                return out
+                return self._field_labels(node.value.id, node.slice.value, node.lineno)
             # Unknown key/index: conservative.
-            return self._expr_labels(node.value) | self._expr_labels(node.slice)
+            return {label.extend("prop", "subscript", node.lineno, effect=_UNKNOWN_TRANSFORM)
+                    for label in self._expr_labels(node.value) | self._expr_labels(node.slice)}
         if isinstance(node, ast.Attribute):
             dotted = _dotted_name(node)
             if dotted and dotted in TAINT_SOURCES:
                 return {TaintLabel(origin=f"source:{dotted}", steps=(TraceStep("source", dotted, getattr(node, "lineno", None)),))}
-            return self._expr_labels(node.value)
+            return {label.extend("prop", "attribute", node.lineno, effect=_UNKNOWN_TRANSFORM)
+                    for label in self._expr_labels(node.value)}
         if isinstance(node, ast.Call):
             call_name = self.resolver.resolve(node.func)
             if call_name in TAINT_SOURCES or any(call_name.endswith(s) for s in TAINT_SOURCES):
                 return {TaintLabel(origin=f"source:{call_name}", steps=(TraceStep("source", call_name, getattr(node, "lineno", None)),))}
 
-            # Sanitizers remove taint from their outputs.
-            # If tainted data enters sanitizer args/receiver, output is treated as untainted.
-            if _is_sanitizer_call(node.func, call_name):
-                return set()
+            escaped = self._html_escape_labels(node)
+            if escaped is not None:
+                return escaped
 
             # Local function call: return taint from summary.
-            if isinstance(node.func, ast.Name) and node.func.id in self.known_functions:
+            if isinstance(node.func, ast.Name) and node.func.id in self.functions:
                 callee = node.func.id
                 summ = self.summaries.get(callee)
                 if summ:
-                    out: Set[TaintLabel] = set()
-                    for i, arg in enumerate(node.args):
-                        if i in summ.return_params:
-                            for lbl in self._expr_labels(arg):
-                                out.add(lbl.extend("call", f"{callee}() return", getattr(node, "lineno", None)))
-                    return out
-
-                # Unknown summary yet: conservative.
-                out: Set[TaintLabel] = set()
-                for a in node.args:
-                    for lbl in self._expr_labels(a):
-                        out.add(lbl.extend("call", f"{callee}()", getattr(node, "lineno", None)))
-                return out
-
-            # Conservative: return taint if any arg is tainted.
-            out: Set[TaintLabel] = set()
-            for a in list(node.args) + [kw.value for kw in node.keywords if kw.value is not None]:
-                for lbl in self._expr_labels(a):
-                    out.add(lbl.extend("call", call_name or "call", getattr(node, "lineno", None)))
-            return out
+                    return self._returned_params(node, summ)
+            return self._unknown_call_labels(node, call_name)
         if isinstance(node, ast.JoinedStr):
             out: Set[TaintLabel] = set()
             for v in node.values:
                 out |= self._expr_labels(v)
             if out:
-                return {lbl.extend("prop", "f-string", getattr(node, "lineno", None)) for lbl in out}
+                return {lbl.extend("prop", "f-string", node.lineno, effect=_UNKNOWN_TRANSFORM) for lbl in out}
             return set()
         if isinstance(node, ast.FormattedValue):
             return self._expr_labels(node.value)
         if isinstance(node, ast.BinOp):
             out = self._expr_labels(node.left) | self._expr_labels(node.right)
             if out:
-                return {lbl.extend("prop", "binop", getattr(node, "lineno", None)) for lbl in out}
+                return {lbl.extend("prop", "binop", node.lineno, effect=_UNKNOWN_TRANSFORM) for lbl in out}
             return set()
         if isinstance(node, ast.BoolOp):
             out: Set[TaintLabel] = set()
@@ -422,39 +725,30 @@ class _Summarizer(ast.NodeVisitor):
             for c in node.comparators:
                 out |= self._expr_labels(c)
             if out:
-                return {lbl.extend("prop", "compare", getattr(node, "lineno", None)) for lbl in out}
+                return {lbl.extend("prop", "compare", node.lineno, effect=_UNKNOWN_TRANSFORM) for lbl in out}
             return set()
         return set()
-
-    def visit_Import(self, node: ast.Import) -> None:
-        self.resolver.on_import(node)
-
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        self.resolver.on_importfrom(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         # Special-case: assign from a local function returning a dict literal summary.
         call_return_dict: Optional[Dict[str, Set[TaintLabel]]] = None
-        if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id in self.known_functions:
+        if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id in self.functions:
             callee = node.value.func.id
             summ = self.summaries.get(callee)
             if summ and summ.return_dict:
-                call_return_dict = {}
-                for k, ls in summ.return_dict.items():
-                    merged: Set[TaintLabel] = set()
-                    for lbl in ls:
-                        merged.add(lbl.extend("call", f"{callee}() return[{k!r}]", getattr(node.value, "lineno", None)))
-                    call_return_dict[k] = merged
+                call_return_dict = self._returned_fields(node.value, summ)
 
         labels = self._expr_labels(node.value)
         if labels:
             labels = {lbl.extend("assign", "=", getattr(node, "lineno", None)) for lbl in labels}
+        self._visit_unpack(node.targets, node.value, node.lineno)
         for t in node.targets:
             # Dict key assignment: data["poison"] = input()
             if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and isinstance(t.slice, ast.Constant) and isinstance(t.slice.value, str):
                 self.env.set_dict_key(t.value.id, t.slice.value, set(labels))
                 continue
             if isinstance(t, ast.Name):
+                self._remember_callable(t.id, node.value)
                 if call_return_dict is not None:
                     self.env.set_dict(t.id, call_return_dict)
                     continue
@@ -489,18 +783,13 @@ class _Summarizer(ast.NodeVisitor):
             labels = {lbl.extend("assign", "=", getattr(node, "lineno", None)) for lbl in labels}
         if isinstance(node.target, ast.Subscript) and isinstance(node.target.value, ast.Name) and isinstance(node.target.slice, ast.Constant) and isinstance(node.target.slice.value, str):
             self.env.set_dict_key(node.target.value.id, node.target.slice.value, set(labels))
-        elif isinstance(node.target, ast.Name):
-            if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id in self.known_functions:
+        elif isinstance(node.target, ast.Name) and node.value is not None:
+            self._remember_callable(node.target.id, node.value)
+            if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id in self.functions:
                 callee = node.value.func.id
                 summ = self.summaries.get(callee)
                 if summ and summ.return_dict:
-                    call_return_dict = {}
-                    for k, ls in summ.return_dict.items():
-                        merged: Set[TaintLabel] = set()
-                        for lbl in ls:
-                            merged.add(lbl.extend("call", f"{callee}() return[{k!r}]", getattr(node.value, "lineno", None)))
-                        call_return_dict[k] = merged
-                    self.env.set_dict(node.target.id, call_return_dict)
+                    self.env.set_dict(node.target.id, self._returned_fields(node.value, summ))
                     self.generic_visit(node)
                     return
             if isinstance(node.value, ast.Dict):
@@ -524,24 +813,6 @@ class _Summarizer(ast.NodeVisitor):
                 self.env.set(node.target.id, set(labels))
         self.generic_visit(node)
 
-    def visit_If(self, node: ast.If) -> None:
-        const = _const_bool(node.test)
-        if const is False:
-            # Dead body: skip, but still analyze else-branch if present.
-            for stmt in node.orelse:
-                self.visit(stmt)
-            return
-        if const is True:
-            for stmt in node.body:
-                self.visit(stmt)
-            return
-        # Unknown condition: conservative (analyze both).
-        for stmt in node.body:
-            self.visit(stmt)
-        for stmt in node.orelse:
-            self.visit(stmt)
-        return
-
     def visit_Return(self, node: ast.Return) -> None:
         if node.value is None:
             return
@@ -553,104 +824,58 @@ class _Summarizer(ast.NodeVisitor):
                     v_labels = self._expr_labels(v_node)
                     if v_labels:
                         v_labels = {lbl.extend("prop", f"return[{k_node.value!r}]", getattr(node, "lineno", None)) for lbl in v_labels}
-                    mapping[k_node.value] = set(v_labels)
-            if mapping:
-                self.return_dict = mapping
+                    mapping[k_node.value] = v_labels
+            for key, labels in mapping.items():
+                self.return_dict.setdefault(key, set()).update(labels)
             self.generic_visit(node)
             return
         for lbl in self._expr_labels(node.value):
             if lbl.origin.startswith("param:"):
-                self.return_params.add(int(lbl.origin.split(":", 1)[1]))
+                self.return_params.add((int(lbl.origin.split(":", 1)[1]), lbl.protection))
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
-        call_name = self.resolver.resolve(node.func)
+        for name in self._call_names(node):
+            summary = self.summaries.get(name)
+            if summary:
+                for template in summary.sink_templates:
+                    for label in self._apply_sink_template(node, summary, template):
+                        self._record_template(label, template.rule_id, template.title, template.severity,
+                                              template.sink_call, template.sink_lineno, template.context)
 
-        # Pull callee sink templates into caller summary (interprocedural).
-        if isinstance(node.func, ast.Name) and node.func.id in self.known_functions:
-            callee = node.func.id
-            summ = self.summaries.get(callee)
-            if summ:
-                for templ in summ.sink_templates:
-                    if templ.param_index < len(node.args):
-                        for lbl in self._expr_labels(node.args[templ.param_index]):
-                            if lbl.origin.startswith("param:"):
-                                caller_idx = int(lbl.origin.split(":", 1)[1])
-                                steps = lbl.steps + (TraceStep("call", f"{callee}()", getattr(node, "lineno", None)),) + templ.steps_from_param[1:]
-                                self.sink_templates.append(
-                                    SinkTemplate(
-                                        param_index=caller_idx,
-                                        key=templ.key,
-                                        rule_id=templ.rule_id,
-                                        title=templ.title,
-                                        severity=templ.severity,
-                                        sink_call=templ.sink_call,
-                                        sink_lineno=templ.sink_lineno,
-                                        steps_from_param=steps,
-                                    )
-                                )
-
-        # Record direct sinks reached inside this function (param-derived).
-        any_tainted = False
-        arg_labels: List[Set[TaintLabel]] = []
-        for a in list(node.args) + [kw.value for kw in node.keywords if kw.value is not None]:
-            ls = self._expr_labels(a)
-            arg_labels.append(ls)
-            any_tainted = any_tainted or bool(ls)
-
-        shell_true = False
-        if call_name in ("subprocess.run", "subprocess.Popen"):
-            for kw in node.keywords:
-                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
-                    shell_true = True
-
-        for spec in self.sinks:
-            if spec.rule_id == "PY003":
-                if call_name in spec.names and shell_true:
-                    for ls in arg_labels:
-                        for lbl in ls:
-                            if lbl.origin.startswith("param:"):
-                                idx = int(lbl.origin.split(":", 1)[1])
-                                steps = lbl.steps + (TraceStep("sink", f"{call_name}(shell=True)", getattr(node, "lineno", None)),)
-                                self.sink_templates.append(
-                                    SinkTemplate(idx, None, spec.rule_id, spec.title, clamp01(spec.severity), f"{call_name}(shell=True)", getattr(node, "lineno", None), steps)
-                                )
-                continue
-
-            if call_name and any(_sink_name_matches(call_name, n) for n in spec.names):
-                for ls in arg_labels:
-                    for lbl in ls:
-                        key_req: Optional[str] = None
-                        if lbl.origin.startswith("paramkey:"):
-                            # paramkey:<idx>:<key>
-                            _, idx_s, key_req = lbl.origin.split(":", 2)
-                            idx = int(idx_s)
-                        elif lbl.origin.startswith("param:"):
-                            idx = int(lbl.origin.split(":", 1)[1])
-                        else:
-                            continue
-                        sev = spec.severity + (0.10 if any_tainted else 0.0)
-                        if call_name in ("os.system", "subprocess.run", "subprocess.call") and node.args and _is_constant_str(node.args[0]):
-                            sev = max(0.20, sev - 0.35)
-                        steps = lbl.steps + (TraceStep("sink", call_name, getattr(node, "lineno", None)),)
-                        self.sink_templates.append(
-                            SinkTemplate(idx, key_req, spec.rule_id, spec.title, clamp01(sev), call_name, getattr(node, "lineno", None), steps)
-                        )
-                break
+        for spec, display, severity, labels in self._sink_inputs(node):
+            for label in labels:
+                traced = label.extend("sink", display, node.lineno)
+                self._record_template(traced, spec.rule_id, spec.title, severity, display, node.lineno, spec.context)
 
         self.generic_visit(node)
 
+    def _record_template(self, label: TaintLabel, rule_id: str, title: str, severity: float,
+                         call: str, lineno: Optional[int], context: Optional[str]) -> None:
+        parts = label.origin.split(":", 2)
+        if parts[0] in {"param", "paramkey"}:
+            self.sink_templates.append(SinkTemplate(int(parts[1]), parts[2] if len(parts) == 3 else None,
+                                                    rule_id, title, clamp01(severity), call, lineno,
+                                                    label.steps, label.protection, context))
 
-class _Instantiator(ast.NodeVisitor):
-    def __init__(self, *, known_functions: Set[str], summaries: Dict[str, FunctionSummary], sinks: List[SinkSpec]) -> None:
-        self.known_functions = known_functions
+
+class _Instantiator(_FlowVisitor):
+    def __init__(self, *, functions: Dict[str, ast.arguments], summaries: Dict[str, FunctionSummary],
+                 sinks: List[SinkSpec], html_escapers: Dict[str, int], yaml_loader_mutated: bool) -> None:
+        self.functions = functions
+        self.sink_names = frozenset(name for spec in sinks for name in spec.names)
+        self.sink_roots = frozenset(name.split(".", 1)[0] for name in self.sink_names)
+        self.yaml_loader_mutated = yaml_loader_mutated
         self.summaries = summaries
         self.sinks = sinks
+        self.html_escapers = html_escapers
         self.resolver = _Resolver()
         self.env = _Env()
         self.findings: List[StructuralFinding] = []
 
     def _expr_labels(self, node: ast.AST) -> Set[TaintLabel]:
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.Starred)):
+            return self._input_labels(node)
         if isinstance(node, ast.Name):
             return self.env.get(node.id)
         if isinstance(node, ast.Subscript):
@@ -659,72 +884,51 @@ class _Instantiator(ast.NodeVisitor):
                 return {TaintLabel(origin=f"source:{dotted}", steps=(TraceStep("source", dotted, getattr(node, "lineno", None)),))}
             if isinstance(node.value, ast.Name) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
                 return self.env.get_dict_key(node.value.id, node.slice.value)
-            return self._expr_labels(node.value) | self._expr_labels(node.slice)
+            return {label.extend("prop", "subscript", node.lineno, effect=_UNKNOWN_TRANSFORM)
+                    for label in self._expr_labels(node.value) | self._expr_labels(node.slice)}
         if isinstance(node, ast.Attribute):
             dotted = _dotted_name(node)
             if dotted and dotted in TAINT_SOURCES:
                 return {TaintLabel(origin=f"source:{dotted}", steps=(TraceStep("source", dotted, getattr(node, "lineno", None)),))}
-            return self._expr_labels(node.value)
+            return {label.extend("prop", "attribute", node.lineno, effect=_UNKNOWN_TRANSFORM)
+                    for label in self._expr_labels(node.value)}
         if isinstance(node, ast.Call):
             call_name = self.resolver.resolve(node.func)
             if call_name in TAINT_SOURCES or any(call_name.endswith(s) for s in TAINT_SOURCES):
                 return {TaintLabel(origin=f"source:{call_name}", steps=(TraceStep("source", call_name, getattr(node, "lineno", None)),))}
 
-            # Sanitizers remove taint from their outputs.
-            if _is_sanitizer_call(node.func, call_name):
-                return set()
+            escaped = self._html_escape_labels(node)
+            if escaped is not None:
+                return escaped
 
-            if isinstance(node.func, ast.Name) and node.func.id in self.known_functions:
+            if isinstance(node.func, ast.Name) and node.func.id in self.functions:
                 callee = node.func.id
                 summ = self.summaries.get(callee)
 
-                # Instantiate sink templates inside callee.
                 if summ:
                     for templ in summ.sink_templates:
-                        if templ.param_index < len(node.args):
-                            if templ.key is not None and isinstance(node.args[templ.param_index], ast.Name):
-                                arg_labels = self.env.get_dict_key(node.args[templ.param_index].id, templ.key)
-                            else:
-                                arg_labels = self._expr_labels(node.args[templ.param_index])
-                            for lbl in arg_labels:
-                                merged = TaintLabel(lbl.origin, lbl.steps + (TraceStep("call", f"{callee}()", getattr(node, "lineno", None)),) + templ.steps_from_param[1:])
-                                self._emit_template_finding(templ, merged, callsite_lineno=getattr(node, "lineno", None))
+                        for lbl in self._apply_sink_template(node, summ, templ):
+                            self._emit_template_finding(templ, lbl, callsite_lineno=node.lineno)
 
-                # Return labels from summary.
-                out: Set[TaintLabel] = set()
-                if summ:
-                    for i, arg in enumerate(node.args):
-                        if i in summ.return_params:
-                            for lbl in self._expr_labels(arg):
-                                out.add(lbl.extend("call", f"{callee}() return", getattr(node, "lineno", None)))
+                    out = self._returned_params(node, summ)
                     # If callee returns a dict, conservatively union key labels for expression usage.
-                    for ls in summ.return_dict.values():
-                        for lbl in ls:
-                            out.add(lbl.extend("call", f"{callee}() return", getattr(node, "lineno", None)))
-                else:
-                    for a in node.args:
-                        for lbl in self._expr_labels(a):
-                            out.add(lbl.extend("call", f"{callee}()", getattr(node, "lineno", None)))
-                return out
-
-            out: Set[TaintLabel] = set()
-            for a in list(node.args) + [kw.value for kw in node.keywords if kw.value is not None]:
-                for lbl in self._expr_labels(a):
-                    out.add(lbl.extend("call", call_name or "call", getattr(node, "lineno", None)))
-            return out
+                    for labels in self._returned_fields(node, summ).values():
+                        out.update(labels)
+                    return out
+            return self._unknown_call_labels(node, call_name)
         if isinstance(node, ast.JoinedStr):
             out: Set[TaintLabel] = set()
             for v in node.values:
                 out |= self._expr_labels(v)
             if out:
-                return {lbl.extend("prop", "f-string", getattr(node, "lineno", None)) for lbl in out}
+                return {lbl.extend("prop", "f-string", node.lineno, effect=_UNKNOWN_TRANSFORM) for lbl in out}
             return set()
         if isinstance(node, ast.FormattedValue):
             return self._expr_labels(node.value)
         if isinstance(node, ast.BinOp):
             out = self._expr_labels(node.left) | self._expr_labels(node.right)
             if out:
-                return {lbl.extend("prop", "binop", getattr(node, "lineno", None)) for lbl in out}
+                return {lbl.extend("prop", "binop", node.lineno, effect=_UNKNOWN_TRANSFORM) for lbl in out}
             return set()
         if isinstance(node, ast.BoolOp):
             out: Set[TaintLabel] = set()
@@ -739,7 +943,7 @@ class _Instantiator(ast.NodeVisitor):
             for c in node.comparators:
                 out |= self._expr_labels(c)
             if out:
-                return {lbl.extend("prop", "compare", getattr(node, "lineno", None)) for lbl in out}
+                return {lbl.extend("prop", "compare", node.lineno, effect=_UNKNOWN_TRANSFORM) for lbl in out}
             return set()
         return set()
 
@@ -775,34 +979,25 @@ class _Instantiator(ast.NodeVisitor):
             )
         )
 
-    def visit_Import(self, node: ast.Import) -> None:
-        self.resolver.on_import(node)
-
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        self.resolver.on_importfrom(node)
-
     def visit_Assign(self, node: ast.Assign) -> None:
         # Special-case: assign from a local function returning a dict literal summary.
         call_return_dict: Optional[Dict[str, Set[TaintLabel]]] = None
-        if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id in self.known_functions:
+        if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id in self.functions:
             callee = node.value.func.id
             summ = self.summaries.get(callee)
             if summ and summ.return_dict:
-                call_return_dict = {}
-                for k, ls in summ.return_dict.items():
-                    merged: Set[TaintLabel] = set()
-                    for lbl in ls:
-                        merged.add(lbl.extend("call", f"{callee}() return[{k!r}]", getattr(node.value, "lineno", None)))
-                    call_return_dict[k] = merged
+                call_return_dict = self._returned_fields(node.value, summ)
 
         labels = self._expr_labels(node.value)
         if labels:
             labels = {lbl.extend("assign", "=", getattr(node, "lineno", None)) for lbl in labels}
+        self._visit_unpack(node.targets, node.value, node.lineno)
         for t in node.targets:
             if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and isinstance(t.slice, ast.Constant) and isinstance(t.slice.value, str):
                 self.env.set_dict_key(t.value.id, t.slice.value, set(labels))
                 continue
             if isinstance(t, ast.Name):
+                self._remember_callable(t.id, node.value)
                 if call_return_dict is not None:
                     self.env.set_dict(t.id, call_return_dict)
                     continue
@@ -835,18 +1030,13 @@ class _Instantiator(ast.NodeVisitor):
             labels = {lbl.extend("assign", "=", getattr(node, "lineno", None)) for lbl in labels}
         if isinstance(node.target, ast.Subscript) and isinstance(node.target.value, ast.Name) and isinstance(node.target.slice, ast.Constant) and isinstance(node.target.slice.value, str):
             self.env.set_dict_key(node.target.value.id, node.target.slice.value, set(labels))
-        elif isinstance(node.target, ast.Name):
-            if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id in self.known_functions:
+        elif isinstance(node.target, ast.Name) and node.value is not None:
+            self._remember_callable(node.target.id, node.value)
+            if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id in self.functions:
                 callee = node.value.func.id
                 summ = self.summaries.get(callee)
                 if summ and summ.return_dict:
-                    call_return_dict = {}
-                    for k, ls in summ.return_dict.items():
-                        merged: Set[TaintLabel] = set()
-                        for lbl in ls:
-                            merged.add(lbl.extend("call", f"{callee}() return[{k!r}]", getattr(node.value, "lineno", None)))
-                        call_return_dict[k] = merged
-                    self.env.set_dict(node.target.id, call_return_dict)
+                    self.env.set_dict(node.target.id, self._returned_fields(node.value, summ))
                     self.generic_visit(node)
                     return
             if isinstance(node.value, ast.Dict):
@@ -870,87 +1060,38 @@ class _Instantiator(ast.NodeVisitor):
                 self.env.set(node.target.id, set(labels))
         self.generic_visit(node)
 
-    def visit_If(self, node: ast.If) -> None:
-        const = _const_bool(node.test)
-        if const is False:
-            for stmt in node.orelse:
-                self.visit(stmt)
-            return
-        if const is True:
-            for stmt in node.body:
-                self.visit(stmt)
-            return
-        for stmt in node.body:
-            self.visit(stmt)
-        for stmt in node.orelse:
-            self.visit(stmt)
-        return
+    def visit_Module(self, node: ast.Module) -> None:
+        self.visit_block(node.body)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         # New scope for function locals (we still allow sources inside to taint locals).
         prev_env = self.env
         self.env = _Env()
+        self.env.callables = prev_env.callables.copy()
         # Params start untainted in concrete execution, unless a caller passes tainted values.
-        for a in node.args.posonlyargs + node.args.args:
-            self.env.set(a.arg, set())
-        for stmt in node.body:
-            self.visit(stmt)
+        for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+            self.env.callables[a.arg] = frozenset({""})
+        self.visit_block(node.body)
         self.env = prev_env
 
     def visit_Call(self, node: ast.Call) -> None:
-        call_name = self.resolver.resolve(node.func)
-        args = list(node.args) + [kw.value for kw in node.keywords if kw.value is not None]
-        labels_by_arg = [self._expr_labels(a) for a in args]
-        any_tainted = any(bool(s) for s in labels_by_arg)
+        for name in self._call_names(node):
+            summary = self.summaries.get(name)
+            if summary:
+                for template in summary.sink_templates:
+                    for label in self._apply_sink_template(node, summary, template):
+                        self._emit_template_finding(template, label, callsite_lineno=node.lineno)
 
-        # If this is a local function call (even as a statement), instantiate callee sink templates.
-        if isinstance(node.func, ast.Name) and node.func.id in self.known_functions:
-            callee = node.func.id
-            summ = self.summaries.get(callee)
-            if summ:
-                for templ in summ.sink_templates:
-                    if templ.param_index < len(node.args):
-                        if templ.key is not None and isinstance(node.args[templ.param_index], ast.Name):
-                            arg_ls = self.env.get_dict_key(node.args[templ.param_index].id, templ.key)
-                        else:
-                            arg_ls = self._expr_labels(node.args[templ.param_index])
-                        for lbl in arg_ls:
-                            merged = TaintLabel(
-                                lbl.origin,
-                                lbl.steps + (TraceStep("call", f"{callee}()", getattr(node, "lineno", None)),) + templ.steps_from_param[1:],
-                            )
-                            self._emit_template_finding(templ, merged, callsite_lineno=getattr(node, "lineno", None))
-
-        shell_true = False
-        if call_name in ("subprocess.run", "subprocess.Popen"):
-            for kw in node.keywords:
-                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
-                    shell_true = True
-
-        for spec in self.sinks:
-            if spec.rule_id == "PY003":
-                if call_name in spec.names and shell_true and any_tainted:
-                    best = _pick_best(set().union(*labels_by_arg))
-                    self._add_direct_finding(
-                        spec=spec,
-                        node=node,
-                        message=f"Shell-enabled subprocess call detected: {call_name} (shell=True).",
-                        path=_labels_to_path_strings(best) + [f"sink:{call_name}(shell=True)@L{getattr(node,'lineno',None)}"],
-                        severity=spec.severity + 0.05,
-                    )
-                continue
-
-            if call_name and any(_sink_name_matches(call_name, n) for n in spec.names):
-                if not any_tainted:
-                    break
-                best = _pick_best(set().union(*labels_by_arg))
-                sev = spec.severity + 0.10
-                msg = f"Risky call detected: {call_name}. One or more arguments appear tainted by user-controlled input."
-                if call_name in ("os.system", "subprocess.run", "subprocess.call") and node.args and _is_constant_str(node.args[0]):
-                    sev = max(0.20, sev - 0.35)
-                    msg += " Argument looks constant; severity reduced."
-                self._add_direct_finding(spec=spec, node=node, message=msg, path=_labels_to_path_strings(best) + [f"sink:{call_name}@L{getattr(node,'lineno',None)}"], severity=sev)
-                break
+        for spec, display, severity, labels in self._sink_inputs(node):
+            best = _pick_best(labels)
+            if spec.policy == "shell":
+                message = f"Shell-enabled subprocess call detected: {display}."
+            else:
+                message = f"Risky call detected: {display}. One or more arguments appear tainted by user-controlled input."
+                if display in ("os.system", "subprocess.run", "subprocess.call") and node.args and _is_constant_str(node.args[0]):
+                    message += " Argument looks constant; severity reduced."
+            self._add_direct_finding(spec=spec, node=node, message=message,
+                                     path=_labels_to_path_strings(best) + [f"sink:{display}@L{node.lineno}"], severity=severity)
 
         self.generic_visit(node)
 
@@ -993,26 +1134,38 @@ class StructuralEngine:
             )
 
         func_nodes: Dict[str, ast.FunctionDef] = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
-        known_functions = set(func_nodes.keys())
-
-        summaries: Dict[str, FunctionSummary] = {n: FunctionSummary(return_params=set(), return_dict={}, sink_templates=tuple()) for n in known_functions}
+        functions = {name: node.args for name, node in func_nodes.items()}
+        html_escapers = _verified_html_escapers(tree)
+        yaml_loader_mutated = any(
+            isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
+            and node.attr in {"SafeLoader", "CSafeLoader"}
+            or isinstance(node, ast.Call) and (_dotted_name(node.func) or "").split(".")[-1]
+            in {"add_constructor", "add_multi_constructor"}
+            for node in ast.walk(tree)
+        )
+        options = dict(functions=functions, sinks=self.sinks, html_escapers=html_escapers,
+                       yaml_loader_mutated=yaml_loader_mutated)
+        summaries: Dict[str, FunctionSummary] = {
+            name: FunctionSummary(set(), {}, (), parameters) for name, parameters in functions.items()
+        }
 
         # Fixpoint: summarize functions until stable (bounded iterations).
         for _ in range(10):
             changed = False
             for name, fn in func_nodes.items():
-                summarizer = _Summarizer(known_functions=known_functions, summaries=summaries, sinks=self.sinks)
-                summarizer.param_name_to_index = {a.arg: i for i, a in enumerate(fn.args.posonlyargs + fn.args.args)}
-                # Seed param labels
-                summarizer.env = _Env()
-                for i, a in enumerate(fn.args.posonlyargs + fn.args.args):
+                summarizer = _Summarizer(summaries=summaries, **options)
+                for statement in tree.body:
+                    if isinstance(statement, (ast.Import, ast.ImportFrom)):
+                        summarizer.visit(statement)
+                for i, a in enumerate(fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs):
+                    summarizer.env.callables[a.arg] = frozenset({""})
                     summarizer.env.set(a.arg, {TaintLabel(origin=f"param:{i}", steps=(TraceStep("param", a.arg, getattr(fn, "lineno", None)),))})
-                for stmt in fn.body:
-                    summarizer.visit(stmt)
+                summarizer.visit_block(fn.body)
                 new_sum = FunctionSummary(
                     return_params=set(summarizer.return_params),
                     return_dict=dict(summarizer.return_dict),
                     sink_templates=tuple(summarizer.sink_templates),
+                    parameters=fn.args,
                 )
                 old_sum = summaries.get(name)
                 if (
@@ -1026,7 +1179,7 @@ class StructuralEngine:
             if not changed:
                 break
 
-        inst = _Instantiator(known_functions=known_functions, summaries=summaries, sinks=self.sinks)
+        inst = _Instantiator(summaries=summaries, **options)
         inst.visit(tree)
         findings = inst.findings
 

@@ -1,287 +1,88 @@
-# Heimdall (헤임달)
+# Heimdall
 
-**Hybrid Threat Analysis Engine for Vulnerable Application Assessment**
+Heimdall은 Python 소스를 실행하지 않고 외부 입력이 명령 실행·SQL·HTTP 요청 같은 민감한 호출에 도달하는지 추적하는 연구·실습용 정적 분석기입니다. 탐지 규칙, 위치, 데이터 전파 경로를 보고합니다.
 
-Python 기반 보안 엔지니어링 도구로, **OWASP PyGoat** 등 모의 취약 애플리케이션(`target_app`)의 소스 코드를 대상으로 **자동 보안 진단·위협 근거 추출·AI 보조 검증**을 수행합니다.  
-단순 시그니처 매칭을 넘어, **코드의 의도(Semantic)** 와 **데이터 흐름(Structural)** 을 동시에 분석해 재현 가능한 인사이트를 제공합니다.
+| 검증 범위 | 관측 결과 |
+|---|---|
+| 합성 회귀 100건, 최초 → 개선 AST | **F1 60.98% → 80.85%** |
+| 별도 보관한 합성 독립 평가 40건, 최초 → 개선 AST | **Accuracy 80% → 100%** |
+| 내부 릴리스 검증 | **89/89 통과**, 기존 78건과 CLI 11건 |
 
-> *"단순한 패턴 매칭을 넘어, 코드의 의도와 논리를 동시에 꿰뚫어 본다."*
+독립 평가의 40/40은 정상·위험 짝 20개로 구성한 소규모 합성 표본의 관측치입니다. 외부 라벨 검토 및 실제 운영 성능은 미검증입니다. 공개 ZIP으로는 동봉한 CLI 테스트 11건과 집계 증빙을 확인할 수 있습니다.
 
----
+기본 실행은 **AST 단독**입니다. CodeBERT, 기존 점수 결합 방식인 Hybrid, 필요한 경우에만 모델을 호출하는 조건부 Hybrid는 명시적으로 선택할 수 있습니다. CodeBERT 점수는 학습된 취약점 분류기의 확률이 아니라, 코드 임베딩과 정의된 위협 설명 사이의 유사도를 가공한 보조 신호입니다. [아키텍처와 데이터 흐름](docs/ARCHITECTURE.md)
 
-## 📌 Project Overview
+## 구조 분석 개선
 
-| 항목 | 설명 |
-|------|------|
-| **목적** | 취약점 연습/모의 타겟 앱의 Python 코드에서 Command Injection, Code Execution, SSRF 등 위협 시나리오를 자동 탐지 |
-| **대상** | `target_app` (예: 로컬에 배치한 **PyGoat** `introduction/views.py` 등 Django/Flask 뷰 코드) |
-| **출력** | 사람이 읽는 **Heimdall Report** + 파이프라인 연동용 **JSON (`HybridResult`)** |
-| **핵심 가치** | TIP(Threat Intelligence Platform) 운영 관점의 **시나리오 자동화 · 정형화 · AI 교차 검증** 워크플로를 코드 레벨에서 구현 |
+| 단계 | 최초 버전의 한계와 변경 |
+|---|---|
+| Phase 2-A | 두 분기를 한 상태에 순차 적용하면서 덮어쓴 값이 도달 가능한 다른 경로까지 지워지던 문제를 수정했습니다. 분기별 상태를 유지하고, 도달 가능한 상태를 변수와 필드 단위로 병합합니다. |
+| Phase 2-B | 정제 함수 호출을 이유로 오염 전체를 제거하던 정책을 바꿨습니다. 확인된 `html.escape`의 보호 효과는 선언된 HTML 텍스트 문맥에 한정합니다. |
+| Phase 2-C | 모든 인수를 같은 방식으로 검사하던 규칙을 SQL 문장·바인딩 값, HTTP 목적지·본문 같은 인수 역할에 맞춰 수정했습니다. |
+| Phase 2-D | AST와 AI의 사례별 기여 및 비용을 비교했습니다. 자동 판정은 AST를 채택했고, 선택적 분석을 위해 모델의 지연 로드와 조건부 실행을 유지했습니다. |
 
-### 분석 파이프라인 (요약)
+[분기·인수 역할 기술 사례](docs/TECHNICAL_CASES.md)
 
-```mermaid
-flowchart LR
-  A[target_app 소스<br/>PyGoat / examples] --> B[HeimdallCore]
-  B --> C[SemanticEngine<br/>CodeBERT]
-  B --> D[StructuralEngine<br/>AST + Taint]
-  C --> E[Hybrid Scoring]
-  D --> E
-  E --> F[Report / JSON Insight]
-```
+## 측정 결과
 
----
+공개 회귀 100건은 정상·위험 50건씩이며, 같은 사례를 단계별로 재실행했습니다. 혼동행렬 순서는 `TP/TN/FP/FN`입니다.
 
-## Key Features
+| 단계 | AST 혼동행렬 | AST Accuracy / F1 | 기존 Hybrid F1 |
+|---|---|---|---:|
+| 최초, Phase 1 | 25/43/7/25 | 68% / 60.98% | 62.65% |
+| Phase 2-A | 26/43/7/24 | 69% / 62.65% | 64.29% |
+| Phase 2-B | 29/42/8/21 | 71% / 66.67% | 68.18% |
+| Phase 2-C | 38/44/6/12 | 82% / 80.85% | 80.85% |
+| Phase 2-D | 38/44/6/12 | 82% / 80.85% | 80.85% |
 
-### Capability Mapping (TIP Operations Workflow)
+앞선 튜닝에 사용하지 않고 보관한 합성 독립 평가 40건에서는 다음 값이 관측됐습니다. 두 회차는 같은 40건을 역순으로 측정했고, 판정과 점수가 일치했습니다. 아래에 두 번의 표본을 합산하지 않았습니다.
 
-| TIP Ops 핵심 역량 | Heimdall 구현 | 대응 모듈 |
-|-------------------|---------------|-----------|
-| **① TIP 테스트 시나리오 자동화** | Sink/Source 규칙 기반 **자동 스캔**, `examples/` 벤치마크 시나리오, CLI 일괄 분석 | `structural.py`, `scripts/analyze.py`, `examples/` |
-| **② 수집 데이터 규격화 & Insight 추출** | 탐지 결과를 **dataclass 스키마**로 정형화, Source→Sink **경로(path)**·심각도·룰 ID 포함 JSON/리포트 출력 | `types.py`, `report.py`, `--json` |
-| **③ AI 결과물 검증 & 프롬프트(모델) 개선** | CodeBERT **Semantic** 점수와 AST **Structural** 증거를 **하이브리드 결합**, 신호 불일치 시 `notes`로 오탐/미탐 힌트 제공 | `semantic.py`, `core.py`, `utils/scoring.py` |
+| 방식 | TP/TN/FP/FN | Accuracy | Precision | Recall | F1 | 파일 처리 중 CodeBERT 실행 |
+|---|---|---:|---:|---:|---:|---:|
+| 최초 AST · 최초 Hybrid | 15/17/3/5 | 80% | 83.33% | 75% | 78.95% | 0/40 · 40/40 |
+| 개선 AST | 20/20/0/0 | 100% | 100% | 100% | 100% | 0/40 |
+| 개선 Hybrid | 20/20/0/0 | 100% | 100% | 100% | 100% | 40/40 |
+| CodeBERT 단독 | 3/14/6/17 | 42.5% | 33.33% | 15% | 20.69% | 40/40 |
+| 조건부 Hybrid | 20/20/0/0 | 100% | 100% | 100% | 100% | 20/40 |
 
----
+개선 AST와 개선 Hybrid는 각각 미탐 5건과 오탐 3건을 해소했습니다. 이 8건은 분기·조기 반환의 두 패턴에 집중됐습니다. 회귀 100건에서도 기존 Hybrid는 AST에 정탐을 추가하지 않았습니다. 독립 평가의 초회 40건 처리 시간은 개선 AST **10.6 / 18.5 ms**, 개선 Hybrid **5,117.7 / 8,507.9 ms**, 조건부 Hybrid **3,065.4 / 3,103.7 ms**였습니다. 수치는 순방향 / 역방향 순이며, 동일 Windows CPU와 로컬 모델 캐시를 사용했습니다. 비용 표에는 모델 초기화, Warm 중앙값·P95, 실제 코드 및 앵커 forward 횟수가 따로 기록돼 있습니다. [단계별 CSV](evidence/phase-timeline.csv) · [독립 평가 CSV](evidence/independent-summary.csv) · [유형별 지표·혼동행렬 JSON](evidence/independent-summary.json)
 
-### ① TIP 테스트 시나리오 자동화
+Phase 2-D에서 조건부 Hybrid는 기존 Hybrid보다 초회 전체 처리 시간이 **43.5–44.4% 감소**했습니다. 이 시간의 범위는 개발 36건과 회귀 100건을 합한 136건이며, 두 실행에서 모드와 사례 순서를 반대로 했습니다. 회귀 100건만 놓고 보면 코드 forward는 100회에서 50회로 줄었습니다. [Phase 2-D 비용 집계 CSV](evidence/phase2d-costs.csv) · [계측 범위와 출처 JSON](evidence/phase2d-costs.json)
 
-- **규칙 기반 탐지 엔진**: `DEFAULT_SINKS` (eval/exec, `os.system`, subprocess, pickle, SQL execute 등) 및 `TAINT_SOURCES` (input, `request.POST`/`GET`/`FILES`, Django `request` 계열) 정의
-- **자동 실행 CLI**: 단일 명령으로 타겟 파일 분석
+**해석 범위** — 독립 세트에는 20개의 정상·위험 짝이 있고 유형마다 위험 사례가 4건입니다. 외부 블라인드 라벨 검토와 통계적 유의성 검정은 시행하지 않았습니다. 실제 애플리케이션, 운영 환경, GPU 성능은 검증하지 않았습니다. `40/40`은 해당 합성 표본의 관측치입니다. 공개 회귀 결과와 독립 결과는 합산하지 않았으며, 릴리스에서 보관 데이터를 다시 돌린 검증은 회귀 확인으로 기록했습니다.
 
-```powershell
-$env:PYTHONPATH="src"
-.\.venv\Scripts\python .\scripts\analyze.py --file .\path\to\target_app\views.py
-```
+## 실행
 
-- **회귀 시나리오 세트**: `examples/` 디렉터리에 Sanitizer, Field-sensitive dict, Interprocedural, Dead Code 등 **의도적으로 설계된 테스트 케이스** 포함
-
----
-
-### ② 수집 데이터 규격화 및 Insight/요약 추출
-
-분석 결과는 일관된 스키마로 직렬화됩니다.
-
-| 타입 | 필드 (요약) |
-|------|-------------|
-| `StructuralFinding` | `rule_id`, `title`, `severity`, `lineno`, `message`, `extra.paths` (Source→Sink 경로) |
-| `SemanticResult` | `score`, `top_anchor`, `similarities`, `model_name` |
-| `HybridResult` | `risk_index`, `semantic`, `structural`, `weights`, `notes` |
-
-- **Human-readable**: `format_report()` — Risk Index 바, Finding 목록, **Path 증거** (`source:input -> assign -> call -> sink`)
-- **Machine-readable**: `--json --pretty` — SIEM/TIP 파이프라인·대시보드 연동을 위한 정형 출력
+Python 3.10 이상에서 AST 모드는 표준 라이브러리로 실행할 수 있습니다. 검토 ZIP을 푼 디렉터리 또는 소스 루트에서 실행합니다.
 
 ```powershell
-.\.venv\Scripts\python .\scripts\analyze.py --file .\examples\grand_final.py --json --pretty
+$env:PYTHONPATH = (Resolve-Path src).Path
+python -m heimdall --file demo/sample.py
+python -m heimdall --file demo/sample.py --json --pretty
 ```
 
-> **Note:** 현재 버전은 **애플리케이션 소스/로직 기반** 위협 인텔리전스에 최적화되어 있습니다. HTTP 패킷 캡처 파서는 확장 포인트로, 동일 JSON 스키마에 외부 로그 소스를 매핑할 수 있습니다.
-
----
-
-### ③ AI 결과물 검증 및 프롬프트(모델) 개선
-
-| 레이어 | 역할 | 검증 관점 |
-|--------|------|-----------|
-| **SemanticEngine** | CodeBERT 임베딩 + 위협 **Anchor** 유사도 | “이 코드가 어떤 공격 시나리오에 **문맥적으로** 가까운가?” |
-| **StructuralEngine** | AST + **Interprocedural Taint** + Sanitizer + DCE | “실제로 **Source→Sink 경로**가 존재하는가?” (증거 기반) |
-| **HeimdallCore** | `hybrid_risk()` 가중 결합 + **교차 검증 notes** | Semantic↑ Structural↓ → 오탐 가능성 힌트 등 |
-
-- AI 단독 신뢰 금지: Structural **finding + path** 없이 Semantic만 높은 경우, 리포트 `notes`에 불일치 경고
-- Anchor 세트(`DEFAULT_ANCHORS`)는 위협 유형별로 확장·튜닝 가능 (프롬프트/시나리오 개선에 대응)
-
----
-
-### Structural Engine — 기술 하이라이트
-
-| 기능 | 설명 |
-|------|------|
-| **Interprocedural Taint** | 함수 요약(Fixpoint) + 호출 경계를 넘는 Source→Sink 추적 |
-| **Field-sensitive Dict** | `data['poison']` / `data['safe']` 키 단위 오염 분리 |
-| **Sanitizer** | `html.escape`, `str.replace`, `int()` 등 SAFE_FUNCTIONS 통과 시 untaint |
-| **Dead Code Elimination** | `if False`, `if 1 == 0`, `ast.literal_eval` 기반 상수 조건 분기 스킵 |
-| **Django Sources** | `request.POST.get`, `request.GET['key']`, `request.body` 등 패턴 지원 |
-
----
-
-## 🛠️ System Architecture & Implementation
-
-Heimdall은 **분석 오케스트레이션 · 정적 탐지 엔진 · 정형 출력 · 보안 거버넌스** 레이어로 구성됩니다. 각 컴포넌트는 단일 책임을 유지하며, 파이프라인 연동을 위해 명시적인 데이터 모델(`types.py`)을 공유합니다.
-
-### 자동화 탐지 코어 엔진 (`src/heimdall/`)
-
-| 구분 | 내용 |
-|------|------|
-| **역할** | 시나리오 기반 취약점 분석 파이프라인의 실행 제어, 듀얼 엔진 결과 통합, 최종 위험 지수 산출 |
-| **핵심 구현** | `HeimdallCore` — `SemanticEngine`·`StructuralEngine` 호출 및 `hybrid_risk()` 기반 하이브리드 스코어링 |
-| **관련 경로** | `core.py`, `utils/scoring.py` |
-
-### 정적 구조 분석 엔진 (`src/heimdall/engines/structural.py`)
-
-| 구분 | 내용 |
-|------|------|
-| **역할** | AST 기반 Source/Sink 규칙 적용, Interprocedural Taint 추적, Sanitizer·Dead Code 처리 |
-| **핵심 구현** | `StructuralEngine` — `_Summarizer`(함수 요약·Fixpoint), `_Instantiator`(호출 지점 Finding 생성), `_Env`(필드 단위 dict taint), `SinkTemplate` / `FunctionSummary` |
-| **규칙 정의** | `DEFAULT_SINKS`, `TAINT_SOURCES`, `SAFE_FUNCTIONS`, `_sink_name_matches()` |
-
-### 시맨틱 위협 정렬 엔진 (`src/heimdall/engines/semantic.py`)
-
-| 구분 | 내용 |
-|------|------|
-| **역할** | CodeBERT 임베딩을 통한 코드–위협 시나리오(Anchor) 문맥 유사도 산출 |
-| **핵심 구현** | `SemanticEngine` — `DEFAULT_ANCHORS`, `embed_texts()`, `score()` (cosine similarity → bounded risk proxy) |
-
-### 위협 인사이트 정규화 및 리포팅 (`src/heimdall/types.py`, `report.py`)
-
-| 구분 | 내용 |
-|------|------|
-| **역할** | 비정형 분석 산출물을 일관된 스키마로 모델링하고, 운영·연동용 인사이트로 직렬화 |
-| **핵심 구현** | `HybridResult`, `StructuralFinding`, `SemanticResult` (frozen dataclass) — `extra.paths`에 Source→Sink 증거 경로 보존 |
-| **출력 계층** | `format_report()` — Risk Index·Finding·Path 시각화; CLI `--json` — TIP/SIEM 파이프라인 연동용 JSON |
-
-### 분석 실행 인터페이스 (`scripts/`)
-
-| 구분 | 내용 |
-|------|------|
-| **역할** | `target_app` 소스 파일 단위 분석 요청 수신, 엔진 구동, 리포트/JSON 방출 |
-| **핵심 구현** | `scripts/analyze.py` — `argparse` 기반 CLI, `HeimdallCore.analyze_code()` / `analyze_code_dict()` |
-
-### 보안 무결성 및 자격증명 관리 (`/` 루트, `scripts/`, `SECURITY.md`)
-
-| 구분 | 내용 |
-|------|------|
-| **역할** | 저장소 내 민감 정보 하드코딩 방지, 환경변수 기반 비밀 통제, 외부 취약 연습 앱(PyGoat) 커밋 격리 |
-| **핵심 구현** | `.env.example` / `.gitignore` — 비밀값 템플릿·커밋 제외; `scripts/scan_secrets.py` — 정적 패턴 스캔 및 `--exclude` 기반 벤더 경로 제외 |
-
-### 회귀·벤치마크 시나리오 (`examples/`)
-
-| 구분 | 내용 |
-|------|------|
-| **역할** | Sanitizer, field-sensitive taint, interprocedural propagation, DCE 등 엔진 동작을 검증하는 합성 취약 코드 세트 |
-| **대표 시나리오** | `challenge.py`, `final_boss.py`, `grand_final.py`, `ultimate_stress_test.py` |
-
----
-
-## 📂 Repository Layout
-
-```
-Heimdall/
-├── src/heimdall/
-│   ├── core.py
-│   ├── types.py
-│   ├── report.py
-│   ├── engines/
-│   │   ├── structural.py
-│   │   └── semantic.py
-│   └── utils/
-│       ├── scoring.py
-│       └── logging.py
-├── scripts/
-│   ├── analyze.py
-│   └── scan_secrets.py
-├── examples/
-├── data/
-├── models/
-├── .env.example
-├── SECURITY.md
-├── pyproject.toml
-└── requirements.txt
-```
-
----
-
-## 🚀 Quick Start
-
-### 1. 환경 구성
+설치형 명령이 필요하면 별도 가상환경에서 저장소 루트의 `python -m pip install .` 또는 `python -m pip install -r requirements.txt`로 기본 패키지를 설치한 뒤 `heimdall --file demo/sample.py`를 사용합니다. 설치했거나 위와 같이 `PYTHONPATH`를 설정했다면 `python scripts/analyze.py --file demo/sample.py`도 같은 CLI를 실행합니다. AI 모드는 선택 의존성 `python -m pip install '.[ai]'`와 로컬 Hugging Face 캐시의 `microsoft/codebert-base` 리비전 `3b0952feddeffad0063f274080e3c23d75e7eb39`가 필요합니다. 릴리스 CLI는 모델을 로컬 캐시에서만 불러옵니다.
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\activate
-pip install -r requirements.txt
+python -m heimdall --mode codebert --file demo/sample.py --json
+python -m heimdall --mode hybrid --file demo/sample.py --json
+python -m heimdall --mode conditional --file demo/sample.py --json
 ```
 
-선택: Hugging Face 모델 다운로드 rate limit 완화
+`--mode` 생략 시 `ast`입니다. 결과의 `decision`은 `positive`, `negative`, `error`입니다. 성공적으로 분석한 파일의 종료 코드는 `0`, 인수·입력·구문 오류는 `2`, 모델 또는 실행 오류는 `3`입니다. `negative`는 해당 정책의 판정이며 안전성 인증을 의미하지 않습니다. 기존 Hybrid JSON의 `risk_index`, `semantic`, `structural`, `weights`, `notes`를 보존했습니다. 사용하지 않은 신호는 `null`로 표시합니다.
+
+## 테스트와 증빙 검증
 
 ```powershell
-copy .env.example .env
-# .env 에 HF_TOKEN=hf_... 설정 (선택)
+$env:PYTHONPATH = (Resolve-Path src).Path
+python -B -m unittest discover -s tests -v
+python -B tools/verify_evidence.py
 ```
 
-### 2. 합성 시나리오 분석 (레포 내장)
+위 명령은 동봉한 CLI 테스트 11건과 집계 증빙의 스키마·해시 검증을 실행합니다. 기존 내부 테스트 78건 전체, 평가 원문·라벨 및 원시 측정 로그는 ZIP 밖에 보관합니다. 따라서 ZIP만으로 전체 89건이나 평가 점수의 재실행까지 재현할 수는 없습니다. [검증 보고서](docs/VALIDATION.md) · [공개 파일 목록](PUBLIC_FILES.txt) · [변경 내역](docs/RELEASE_NOTES.md)
 
-```powershell
-$env:PYTHONPATH="src"
-.\.venv\Scripts\python .\scripts\analyze.py --file .\examples\grand_final.py
-```
+## 기여와 라이선스
 
-### 3. PyGoat 등 `target_app` 분석 (로컬 배치)
+프로젝트 소유자는 평가 범위와 단계별 우선순위를 지정하고 검증 결과를 승인했으며, AST 단독 자동 판정을 최종 선택했습니다. ChatGPT/Codex는 승인된 범위에서 코드 수정, 테스트·벤치마크 자동화, 증빙 정리와 문서 초안 작성을 보조했습니다. 이 문서는 확인 가능한 역할만 기록합니다.
 
-PyGoat는 **의도적 취약점**이 포함된 외부 OSS이므로, 본 레포에는 포함하지 않습니다 (`.gitignore` 참고).  
-로컬에 클론한 뒤 경로만 지정해 분석합니다.
-
-```powershell
-.\.venv\Scripts\python .\scripts\analyze.py --file C:\path\to\pygoat\introduction\views.py --json --pretty
-```
-
-### 4. 벤치마크 시나리오 (examples)
-
-| 파일 | 검증 포인트 |
-|------|-------------|
-| `challenge.py` | Sanitizer, dict field-sensitivity, dead code |
-| `final_boss.py` | Interprocedural + `poison` 키만 탐지 |
-| `grand_final.py` | 다단 함수 전파 + `if 2+2==5` DCE |
-| `ultimate_stress_test.py` | Alias, reassignment, 복합 구조 |
-
----
-
-## 🔒 Security & Clean Code
-
-공개 저장소 배포를 전제로 **소스코드 무결성**을 설계·검증할 수 있는 구조를 유지합니다.
-
-| 항목 | 상태 |
-|------|------|
-| 하드코딩 API Key / Token / Password | **없음** (자동 스캔 `TOTAL 0` 확인) |
-| 비밀값 관리 | `.env` + `.env.example` 템플릿 (실제 `.env`는 `.gitignore`) |
-| 공개 전 검증 | `scripts/scan_secrets.py` (`--exclude pygoat` 지원) |
-| 외부 취약 앱 | `pygoat/` 커밋 제외 — 분석 대상으로만 사용 |
-
-```powershell
-.\.venv\Scripts\python .\scripts\scan_secrets.py
-.\.venv\Scripts\python .\scripts\scan_secrets.py --exclude pygoat
-```
-
-자세한 정책: [SECURITY.md](SECURITY.md)
-
----
-
-## 🧰 Tech Stack
-
-| 영역 | 기술 |
-|------|------|
-| Language | Python 3.10+ |
-| Semantic | PyTorch, Hugging Face `transformers` (CodeBERT) |
-| Structural | `ast`, Interprocedural Taint, constant folding (`literal_eval`) |
-| Output | `dataclasses`, JSON, Markdown-style Report |
-
----
-
-## 📈 Roadmap (TIP Ops 확장)
-
-- [ ] `target_app` 디렉터리 일괄 스캔 (`analyze --root`)
-- [ ] HTTP/공격 로그 → `HybridResult` 매핑 어댑터
-- [ ] PyGoat 챕터별 TIP 시나리오 매핑 테이블
-- [ ] Semantic Anchor fine-tuning 및 FP/FN 메트릭 대시보드
-
----
-
-## 📄 License & Disclaimer
-
-- `examples/` 및 분석 대상 **PyGoat** 코드는 **교육·연구 목적**의 취약 패턴 재현용입니다.
-- Heimdall은 **방어·진단 보조** 도구이며, 무단 침해 테스트에 사용해서는 안 됩니다.
-
----
-
-## Author
-
-**Threat Intelligence · Security Engineering**  
-문의 및 기여는 Issues 또는 Pull Request로 환영합니다.
+기준 Git 이력에서 명시적인 프로젝트 라이선스 부여 문서를 확인하지 못했습니다. 이 소스 번들은 공개 승인 전 검토용입니다. 외부 애플리케이션 코드·원시 평가 사례·모델 가중치는 동봉하지 않았습니다. 공개 여부 및 라이선스는 소유자 검토 항목입니다.

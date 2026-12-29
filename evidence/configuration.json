@@ -1,0 +1,53 @@
+{
+  "initial_commit": "1bc75f1ba0653ea980dc6782c6a4f52ad28b223e",
+  "final_origin": "Phase 3 validated final tree",
+  "environment": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "cpu": "AMD Ryzen 7 250 w/ Radeon 780M Graphics",
+    "logical_processors": 16,
+    "packages": {
+      "torch": "2.10.0",
+      "transformers": "5.3.0",
+      "tokenizers": "0.22.2",
+      "numpy": "2.4.3",
+      "huggingface_hub": "1.7.1",
+      "safetensors": "0.7.0"
+    }
+  },
+  "configuration": {
+    "seed": 1917,
+    "threads": 4,
+    "interop_threads": 1,
+    "device": "cpu",
+    "warm_repeats": 5,
+    "batch_size": 1,
+    "max_length": 256,
+    "model": "microsoft/codebert-base",
+    "model_revision": "3b0952feddeffad0063f274080e3c23d75e7eb39",
+    "rounds": 2,
+    "modes": [
+      "initial_ast",
+      "initial_hybrid",
+      "final_ast",
+      "final_hybrid",
+      "codebert",
+      "conditional"
+    ]
+  },
+  "weights": {
+    "semantic": 0.55,
+    "ast": 0.45
+  },
+  "thresholds": {
+    "codebert": 0.9851563614172996,
+    "hybrid": 0.5582186901097004
+  },
+  "conditional_policy": {
+    "mode": "conditional",
+    "gate": "sink_and_source",
+    "threshold": 0.5587442156938744
+  },
+  "automatic_recommendation": "ast",
+  "label_review": "External review unverified",
+  "evaluation_archive_sha256": "e4b090d72421dd5ff73004d0944605882c66339029f55435a1cabb8ef1c5544b"
+}

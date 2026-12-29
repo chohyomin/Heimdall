@@ -1,40 +1,7 @@
-# Security & secrets hygiene
+# 보안 및 공개 범위
 
-## Automated scan (this repo)
+Heimdall은 분석 대상 Python 소스를 문자열로 읽어 정적으로 검사합니다. 기본 실행은 표준 라이브러리만 사용합니다. 선택 AI 실행은 문서에 명시된 기존 로컬 모델 리비전을 읽습니다. 승인된 환경과 신뢰할 수 있는 캐시를 사용하세요.
 
-From the project root (excluding `.venv`):
+공개 후보에는 정상 데모, 분석기 소스, CLI 테스트와 집계 증빙이 들어 있습니다. 원시 평가 코퍼스, 외부 취약 애플리케이션, 비밀 설정, 모델 가중치와 개인 로그는 내부에 보관합니다. 변경 검토 시 [공개 파일 목록](PUBLIC_FILES.txt)과 [무결성 목록](SHA256SUMS.txt)을 확인합니다.
 
-```powershell
-.\.venv\Scripts\python .\scripts\scan_secrets.py
-```
-
-To exclude third-party vulnerable apps (e.g. PyGoat) if you vendor them locally:
-
-```powershell
-.\.venv\Scripts\python .\scripts\scan_secrets.py --exclude pygoat --exclude PyGoat
-```
-
-## What to exclude from GitHub publication
-
-| Path / pattern | Reason |
-|----------------|--------|
-| `.venv/`, `venv/` | Local dependencies, large |
-| `.env`, `.env.local` | Real secrets |
-| `pygoat/`, `PyGoat/` | External OWASP training app; contains intentional vulnerabilities |
-| `models/checkpoints/` | Large binary weights |
-| `**/__pycache__/` | Build artifacts |
-
-## Heimdall core scope (safe to publish)
-
-These directories are the **first-party** analyzer:
-
-- `src/heimdall/`
-- `scripts/analyze.py`, `scripts/scan_secrets.py`
-- `examples/` (synthetic vulnerability demos only; no real credentials)
-- `pyproject.toml`, `requirements.txt`, `README.md`
-
-## If you add real credentials later
-
-1. Put values only in `.env` (see `.env.example`).
-2. Load via `os.environ.get("VAR_NAME")` or `python-dotenv` in entry scripts.
-3. Re-run `scripts/scan_secrets.py` before pushing.
+프로토타입의 정상 판정은 해당 규칙에서 양성 근거가 발견되지 않았음을 뜻합니다. 확인된 입력·구문·모델 오류는 별도 오류로 보고됩니다. [평가 범위와 미검증 항목](docs/VALIDATION.md)

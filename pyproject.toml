@@ -4,16 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "heimdall"
-version = "0.1.0"
-description = "Heimdall: Hybrid vulnerability analysis AI (Semantic CodeBERT + Structural AST/CFG hints)"
+version = "0.2.0rc1"
+description = "Heimdall: AST-first static security analysis for Python"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = [
-  "torch",
-  "transformers",
-  "tokenizers",
-  "numpy",
-]
+dependencies = []
+
+[project.optional-dependencies]
+ai = ["torch", "transformers", "tokenizers", "numpy", "huggingface_hub"]
+
+[project.scripts]
+heimdall = "heimdall.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

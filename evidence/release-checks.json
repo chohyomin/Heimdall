@@ -1,0 +1,82 @@
+{
+  "unit_tests": {
+    "legacy": {
+      "total": 78,
+      "passed": 78
+    },
+    "cli": {
+      "total": 11,
+      "passed": 11
+    }
+  },
+  "regression": {
+    "development": {
+      "ast_total": 36,
+      "ast_matched": 36,
+      "codebert_total": 36,
+      "codebert_matched": 36,
+      "hybrid_total": 36,
+      "hybrid_matched": 36,
+      "conditional_total": 36,
+      "conditional_matched": 36
+    },
+    "public_regression": {
+      "ast_total": 100,
+      "ast_matched": 100,
+      "codebert_total": 100,
+      "codebert_matched": 100,
+      "hybrid_total": 100,
+      "hybrid_matched": 100,
+      "conditional_total": 100,
+      "conditional_matched": 100
+    },
+    "phase3_release_regression": {
+      "ast_total": 40,
+      "ast_matched": 40,
+      "codebert_total": 40,
+      "codebert_matched": 40,
+      "hybrid_total": 40,
+      "hybrid_matched": 40,
+      "conditional_total": 40,
+      "conditional_matched": 40
+    }
+  },
+  "checked_rows": 704,
+  "independent_dataset_use": "release regression on previously evaluated inputs",
+  "cli_cached_model_smoke": {
+    "ast": {
+      "exit_code": 0,
+      "decision": "negative",
+      "semantic_present": false,
+      "status": "ok",
+      "risk_index": 0.0
+    },
+    "codebert": {
+      "exit_code": 0,
+      "decision": "positive",
+      "semantic_present": true,
+      "status": "ok",
+      "risk_index": 0.995342564231553
+    },
+    "hybrid": {
+      "exit_code": 0,
+      "decision": "positive",
+      "semantic_present": true,
+      "status": "ok",
+      "risk_index": 0.5590215589437512
+    },
+    "conditional": {
+      "exit_code": 0,
+      "decision": "positive",
+      "semantic_present": true,
+      "status": "ok",
+      "risk_index": 0.5590215589437512
+    }
+  },
+  "build": {
+    "exit_code": 0,
+    "offline": true,
+    "artifact": "heimdall-0.2.0rc1-py3-none-any.whl",
+    "dependency_free_wheel_smoke": true
+  }
+}

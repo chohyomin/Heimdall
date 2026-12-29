@@ -1,4 +1,3 @@
-torch
-transformers
-tokenizers
-numpy
+# Run from the repository root. The base package has no runtime dependencies.
+# For optional AI modes, use python -m pip install '.[ai]' instead.
+.
